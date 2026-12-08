@@ -477,3 +477,20 @@ class TestTpSl:
         """Test TpSl enum values."""
         assert TpSl.TP.value == "tp"
         assert TpSl.SL.value == "sl"
+
+
+class TestFixedPointFormatting:
+    """Test fixed-point decimal serialization without scientific notation."""
+
+    def test_order_sub_1e4_floats_avoid_scientific_notation(self):
+        order = Order.buy("BTC").size(0.00001).price(0.000025).gtc()
+        action = order.to_action()
+        assert action["orders"][0]["size"] == "0.00001"
+        assert action["orders"][0]["price"] == "0.000025"
+
+    def test_trigger_order_sub_1e4_floats_avoid_scientific_notation(self):
+        trig = TriggerOrder.stop_loss("PEPE").size(0.00001).trigger_price(0.000015).limit(0.000014)
+        action = trig.to_action()
+        assert action["orders"][0]["s"] == "0.00001"
+        assert action["orders"][0]["t"]["trigger"]["triggerPx"] == "0.000015"
+        assert action["orders"][0]["p"] == "0.000014"
