@@ -25,6 +25,21 @@ if TYPE_CHECKING:
     from .client import HyperliquidSDK
 
 
+def format_decimal(value: Union[float, int, str, Decimal]) -> str:
+    """Format numeric order values in fixed-point notation without scientific exponents."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bool, int)):
+        return str(value)
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not dec.is_finite():
+        return str(value)
+    normalized = dec.normalize()
+    if normalized == 0:
+        return "0"
+    return format(normalized, "f")
+
+
 class Side(Enum):
     """Order side."""
     BUY = "buy"
@@ -114,7 +129,7 @@ class Order:
 
     def size(self, size: Union[float, str, Decimal]) -> Order:
         """Set order size in asset units."""
-        self._size = str(size)
+        self._size = format_decimal(size)
         return self
 
     def notional(self, usd: float) -> Order:
@@ -129,7 +144,7 @@ class Order:
 
     def price(self, price: Union[float, int, str, Decimal]) -> Order:
         """Set limit price."""
-        self._price = str(price)
+        self._price = format_decimal(price)
         return self
 
     def limit(self, price: Union[float, int, str, Decimal]) -> Order:
@@ -398,7 +413,7 @@ class TriggerOrder:
 
     def size(self, size: Union[float, str, Decimal]) -> TriggerOrder:
         """Set order size in asset units."""
-        self._size = str(size)
+        self._size = format_decimal(size)
         return self
 
     # ═══════════════ TRIGGER PRICE ═══════════════
@@ -409,7 +424,7 @@ class TriggerOrder:
 
         The order activates when the market price reaches this level.
         """
-        self._trigger_px = str(price)
+        self._trigger_px = format_decimal(price)
         return self
 
     def trigger(self, price: Union[float, int, str, Decimal]) -> TriggerOrder:
@@ -438,7 +453,7 @@ class TriggerOrder:
             price: Limit price for the triggered order
         """
         self._is_market = False
-        self._limit_px = str(price)
+        self._limit_px = format_decimal(price)
         return self
 
     # ═══════════════ OPTIONS ═══════════════

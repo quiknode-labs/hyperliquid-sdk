@@ -1376,5 +1376,95 @@ class TestSDKVersion:
         assert hyperliquid_sdk.__version__.count(".") >= 1
 
 
+class TestAssetResolutionAndPrecision:
+    """Offline regression tests for sparse spot, HIP-3 dex:COIN, notional limit sizing, and ntli rounding."""
+
+    def test_resolve_sparse_spot_and_hip3_dex_prefixed_assets(self):
+        from hyperliquid_sdk import HyperliquidSDK
+
+        sdk = HyperliquidSDK(auto_approve=False)
+        sdk._markets_cache = {
+            "perps": [{"name": "BTC", "szDecimals": 5}],
+            "spot": [
+                {"name": "PURR/USDC", "index": 10000, "szDecimals": 0},
+                # Sparse spot index where array position (1) != index - 10000 (230)
+                {"name": "@230", "index": 10230, "szDecimals": 2},
+                {"name": "HYPE/USDC", "index": 10107, "szDecimals": 2},
+            ],
+            "hip3": {
+                "xyz": [
+                    {"name": "SILVER", "index": 110026, "szDecimals": 2},
+                    {"name": "WHEAT", "index": 110057, "szDecimals": 0},
+                ],
+                "vntl": [
+                    {"name": "WHEAT", "index": 130013, "szDecimals": 3},
+                ],
+            },
+            "hip4": [],
+        }
+        sdk._markets_cache_time = time.time()
+
+        assert sdk._resolve_asset_index("@230") == 10230
+        assert sdk._resolve_asset_index("HYPE/USDC") == 10107
+        assert sdk._resolve_asset_index("xyz:SILVER") == 110026
+        assert sdk._resolve_asset_index("SILVER") == 110026
+        assert sdk._resolve_asset_index("xyz:WHEAT") == 110057
+        assert sdk._resolve_asset_index("vntl:WHEAT") == 130013
+        assert sdk._get_size_decimals("xyz:SILVER") == 2
+        assert sdk._get_size_decimals("xyz:WHEAT") == 0
+        assert sdk._get_size_decimals("vntl:WHEAT") == 3
+
+    def test_limit_order_notional_uses_limit_price_and_avoids_scientific_notation(self):
+        from hyperliquid_sdk import HyperliquidSDK, Order
+        from hyperliquid_sdk.prediction import PredictionSide
+
+        sdk = HyperliquidSDK(private_key="0x" + "11" * 32, auto_approve=False)
+        sdk._markets_cache = {"perps": [{"name": "BTC", "szDecimals": 5}], "spot": [], "hip3": {}, "hip4": []}
+        sdk._markets_cache_time = time.time()
+
+        sent_actions = []
+
+        def fake_build_sign_send(action, **_kwargs):
+            sent_actions.append(action)
+            return {
+                "exchangeResponse": {
+                    "response": {"data": {"statuses": [{"resting": {"oid": 42}}]}}
+                }
+            }
+
+        sdk._build_sign_send = fake_build_sign_send
+        # If get_mid were erroneously called for a priced limit order, fail immediately
+        sdk.get_mid = lambda _asset: (_ for _ in ()).throw(AssertionError("get_mid should not be called"))
+
+        # 1) Sub-1e-4 BTC size from notional=1 at limit price=100000 -> "0.00001" (not "1e-05")
+        sdk.buy("BTC", notional=1.0, price=100000, tif="gtc")
+        assert sent_actions[-1]["orders"][0]["size"] == "0.00001"
+        assert sent_actions[-1]["orders"][0]["price"] == "100000"
+
+        # 2) Fluent Order.buy(...).notional(...).price(...).gtc() sizes against limit price
+        sdk.order(Order.buy("BTC").notional(1200).price(60000).gtc())
+        assert sent_actions[-1]["orders"][0]["size"] == "0.02"
+
+        # 3) HIP-4 prediction limit buy with notional=10 at price="0.50" sizes to 20 contracts (>= 10 USDH min)
+        yes_side = PredictionSide(1, 0, "Yes", "#10", "+10", 100000010, "0.62")
+        sdk.buy(yes_side, notional=10, price="0.50", tif="gtc")
+        assert sent_actions[-1]["orders"][0]["size"] == "20"
+
+    def test_update_isolated_margin_rounds_ntli_without_float_truncation(self):
+        from hyperliquid_sdk import HyperliquidSDK
+
+        sdk = HyperliquidSDK(private_key="0x" + "11" * 32, auto_approve=False)
+        sdk._markets_cache = {"perps": [{"name": "BTC", "szDecimals": 5}], "spot": [], "hip3": {}, "hip4": []}
+        sdk._markets_cache_time = time.time()
+        captured = []
+        sdk._build_sign_send = lambda action, **_kw: (captured.append(action) or {"status": "ok"})
+
+        sdk.update_isolated_margin("BTC", is_buy=True, amount=0.29)
+        sdk.update_isolated_margin("BTC", is_buy=False, amount=-0.29)
+
+        assert captured[0]["ntli"] == 290000
+        assert captured[1]["ntli"] == -290000
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

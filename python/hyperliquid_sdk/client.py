@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 import requests
 from eth_account import Account
 
-from .order import Order, PlacedOrder, Side, TIF, TriggerOrder, TpSl, OrderGrouping
+from .order import Order, PlacedOrder, Side, TIF, TriggerOrder, TpSl, OrderGrouping, format_decimal
 from .prediction import (
     PredictionMarket,
     PredictionMarkets,
@@ -620,22 +620,26 @@ class HyperliquidSDK:
 
         # Handle notional orders
         if order._notional and not order._size:
-            mid = self.get_mid(order.asset)
-            if mid == 0:
-                raise ValidationError(
-                    f"Could not fetch price for {order.asset}",
-                    guidance="Check the asset name or try again.",
-            )
+            if order._tif != TIF.MARKET and order._price is not None:
+                ref_price = Decimal(str(order._price))
+            else:
+                mid = self.get_mid(order.asset)
+                if mid == 0:
+                    raise ValidationError(
+                        f"Could not fetch price for {order.asset}",
+                        guidance="Check the asset name or try again.",
+                    )
+                ref_price = Decimal(str(mid))
             sz_decimals = self._get_size_decimals(order.asset)
             if self._is_prediction_asset(order.asset):
-                size = int(
-                    (Decimal(str(order._notional)) / Decimal(str(mid))).to_integral_value(
+                size: Union[int, float] = int(
+                    (Decimal(str(order._notional)) / ref_price).to_integral_value(
                         rounding="ROUND_CEILING"
                     )
                 )
             else:
-                size = round(order._notional / mid, sz_decimals)
-            order._size = str(size)
+                size = round(float(Decimal(str(order._notional)) / ref_price), sz_decimals)
+            order._size = format_decimal(size)
 
         return self._execute_order(
             order,
@@ -872,7 +876,7 @@ class HyperliquidSDK:
             "twap": {
                 "a": asset_idx,
                 "b": is_buy,
-                "s": str(size),
+                "s": format_decimal(size),
                 "r": reduce_only,
                 "m": duration_minutes,
                 "t": randomize,
@@ -974,7 +978,11 @@ class HyperliquidSDK:
         # Resolve asset name to index if string
         asset_idx = self._resolve_asset_index(asset) if isinstance(asset, str) else asset
         # API expects amount in millionths (1000000 = 1 USD)
-        ntli = int(amount * 1_000_000)
+        ntli = int(
+            (Decimal(str(amount)) * Decimal(1_000_000)).to_integral_value(
+                rounding="ROUND_HALF_UP"
+            )
+        )
 
         action = {
             "type": "updateIsolatedMargin",
@@ -1975,8 +1983,8 @@ class HyperliquidSDK:
                 "order": {
                     "a": asset,
                     "b": side == "buy",
-                    "p": str(price),
-                    "s": str(size),
+                    "p": format_decimal(price),
+                    "s": format_decimal(size),
                     "r": reduce_only,
                     "t": {"limit": {"tif": tif.capitalize()}},
                 },
@@ -2252,8 +2260,8 @@ class HyperliquidSDK:
         order = {
             "a": asset,
             "b": side == "buy",
-            "p": str(price),
-            "s": str(size),
+            "p": format_decimal(price),
+            "s": format_decimal(size),
             "r": reduce_only,
             "t": {"limit": {"tif": tif.capitalize()}},
         }
@@ -2336,10 +2344,18 @@ class HyperliquidSDK:
                     decimals = m.get("szDecimals", 5)
                     self._sz_decimals_cache[asset] = decimals
                     return decimals
-            # Check HIP-3 markets
-            for dex, dex_markets in markets.get("hip3", {}).items():
+            # Check HIP-3 markets (both "dex:COIN" and unprefixed "COIN")
+            hip3_markets = markets.get("hip3", {})
+            if ":" in asset:
+                dex_name, coin_name = asset.split(":", 1)
+                for m in hip3_markets.get(dex_name, []):
+                    if m.get("name") in (coin_name, asset):
+                        decimals = m.get("szDecimals", 5)
+                        self._sz_decimals_cache[asset] = decimals
+                        return decimals
+            for dex, dex_markets in hip3_markets.items():
                 for m in dex_markets:
-                    if m.get("name") == asset:
+                    if m.get("name") == asset or f"{dex}:{m.get('name')}" == asset:
                         decimals = m.get("szDecimals", 5)
                         self._sz_decimals_cache[asset] = decimals
                         return decimals
@@ -2362,6 +2378,8 @@ class HyperliquidSDK:
             return 100_000_000 + int(asset[1:])
         if asset.startswith("+") and asset[1:].isdigit():
             return 100_000_000 + int(asset[1:])
+        if asset.startswith("@") and asset[1:].isdigit():
+            return 10_000 + int(asset[1:])
         if asset.isdigit():
             return int(asset)
 
@@ -2374,21 +2392,31 @@ class HyperliquidSDK:
 
             markets = self._markets_cache
 
-            # Check perps - index is position in universe
+            # Check perps - prefer explicit index field, fallback to universe position
             for i, m in enumerate(markets.get("perps", [])):
                 if m.get("name") == asset:
-                    return i
+                    return int(m.get("index", i))
 
-            # Check spot - index is 10000 + position
+            # Check spot - prefer explicit index field (sparse universe), fallback to 10000 + position
             for i, m in enumerate(markets.get("spot", [])):
                 if m.get("name") == asset:
-                    return 10000 + i
+                    return int(m.get("index", 10_000 + i))
 
-            # Check HIP-3 markets
-            for dex, dex_markets in markets.get("hip3", {}).items():
-                for i, m in enumerate(dex_markets):
-                    if m.get("name") == asset:
-                        return m.get("assetId", i)
+            # Check HIP-3 markets (both "dex:COIN" and unprefixed "COIN")
+            hip3_markets = markets.get("hip3", {})
+            if ":" in asset:
+                dex_name, coin_name = asset.split(":", 1)
+                for m in hip3_markets.get(dex_name, []):
+                    if m.get("name") in (coin_name, asset):
+                        raw_idx = m.get("index") if "index" in m else m.get("assetId")
+                        if raw_idx is not None:
+                            return int(raw_idx)
+            for dex, dex_markets in hip3_markets.items():
+                for m in dex_markets:
+                    if m.get("name") == asset or f"{dex}:{m.get('name')}" == asset:
+                        raw_idx = m.get("index") if "index" in m else m.get("assetId")
+                        if raw_idx is not None:
+                            return int(raw_idx)
 
             # Check HIP-4 prediction market side symbols
             for m in markets.get("hip4", []):
@@ -2466,24 +2494,38 @@ class HyperliquidSDK:
         # Build order
         order = Order(asset=asset, side=side)
 
+        # Handle TIF early so notional limit orders can size against explicit limit price
+        if isinstance(tif, str):
+            tif = TIF(tif.lower())
+        order._tif = tif
+
         # Handle size
         if notional:
-            mid = self.get_mid(asset)
-            if mid == 0:
-                raise ValidationError(
-                    f"Could not fetch price for {asset}",
-                    guidance="Check the asset name or try again.",
-            )
+            if tif != TIF.MARKET and price is not None:
+                ref_price = Decimal(str(price))
+                if ref_price <= 0:
+                    raise ValidationError(
+                        "Price must be positive",
+                        guidance=f"Got price={price}, use a positive value like 67000",
+                    )
+            else:
+                mid = self.get_mid(asset)
+                if mid == 0:
+                    raise ValidationError(
+                        f"Could not fetch price for {asset}",
+                        guidance="Check the asset name or try again.",
+                    )
+                ref_price = Decimal(str(mid))
             # Get size decimals for this market (default 5 for most)
             sz_decimals = self._get_size_decimals(asset)
             if self._is_prediction_asset(asset):
                 size = int(
-                    (Decimal(str(notional)) / Decimal(str(mid))).to_integral_value(
+                    (Decimal(str(notional)) / ref_price).to_integral_value(
                         rounding="ROUND_CEILING"
                     )
                 )
             else:
-                size = round(notional / mid, sz_decimals)
+                size = round(float(Decimal(str(notional)) / ref_price), sz_decimals)
 
         if size is None:
             raise ValidationError(
@@ -2491,16 +2533,11 @@ class HyperliquidSDK:
                 guidance="Use size=0.001 or notional=100",
             )
 
-        order._size = str(size)
-
-        # Handle TIF
-        if isinstance(tif, str):
-            tif = TIF(tif.lower())
-        order._tif = tif
+        order._size = format_decimal(size)
 
         # Handle price (not needed for market orders)
         if tif != TIF.MARKET and price is not None:
-            order._price = str(price)
+            order._price = format_decimal(price)
 
         if reduce_only:
             order._reduce_only = True
